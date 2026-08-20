@@ -1,0 +1,56 @@
+# spangap/gps — generic GNSS receiver straddle.
+#
+# One FreeRTOS task reads NMEA off a UART-attached GNSS receiver, folds every
+# sentence into a working fix, and republishes a full snapshot into ephemeral
+# gps.* on a configurable cadence. Autobauds on enable (identifying the chip by
+# the baud that answers), tunes the receiver's own fix rate where the chip
+# supports it (u-blox M10 PSM cyclic tracking), commands it into its deepest
+# reachable standby on disable, and disciplines the system clock from GPS time.
+#
+# The straddle owns the UART and the parse; a board contributes only Kconfig
+# pin data (CONFIG_GPS_UART_NUM / CONFIG_GPS_RX_PIN / CONFIG_GPS_TX_PIN) via
+# its straddle.yaml `kconfig:` block and stages this straddle from its
+# additional_installs when the receiver is soldered on.
+schema_version: 1
+name: spangap/gps
+prefix: gps
+version: 0.0.0
+firmware: esp-idf
+platforms: [idf]
+# Boot service: constructed and registered by the buildable's generated
+# dispatcher. GpsService::onInit() seeds storage defaults, registers the CLI
+# command, and spawns the GPS task.
+services:
+  - { class: GpsService, header: gps.h }
+
+# The GPS pane rows on the System page. Keys are defaultless here — their
+# defaults are owned by gps.cpp (versioned via s.gps.version); this block only
+# surfaces them. Order 30 slots the section after a board's Hardware (10) and
+# Display (20) blocks.
+settings:
+  - at: [ { id: system } ]
+    order: 30
+    rows:
+      - section: "GPS"
+      - switch: { label: "Enable",       key: "s.gps.enable" }
+      - slider: { label: "Interval (s)", key: "s.gps.interval", min: 0, max: 10 }
+      # Motion assist. Gated on the imu straddle being staged and nothing else:
+      # the accelerometer is soldered to the boards that have one, so a runtime
+      # gate would only hide the control on a board whose part has failed —
+      # taking the evidence off the screen with it. A dead sensor shows up as
+      # imu.state "not present", and the assist fails open (keeps tracking).
+      - switch: { label: "IMU assisted", key: "s.gps.imu_assist" }
+        when_kconfig: "CONFIG_STRADDLE_IMU"
+      - caption: "Only track while the unit is moving."
+        when_kconfig: "CONFIG_STRADDLE_IMU"
+      - slider: { label: "Quiet time (min)", key: "s.gps.quiet_min", min: 1, max: 120 }
+        when_kconfig: "CONFIG_STRADDLE_IMU"
+      # Only where the board's switch leaves the receiver's backup rail alive:
+      # anywhere else, cutting the supply costs the ephemeris and buys a cold
+      # start next time.
+      - switch: { label: "Unpower when off", key: "s.gps.power_off" }
+        when_kconfig: "CONFIG_GPS_POWER_KEEPS_BACKUP"
+      - info:
+          rows:
+            - value: { label: "Status", key: "gps.state" }
+            - value: { label: "Model",  key: "gps.model" }

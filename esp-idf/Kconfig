@@ -1,0 +1,73 @@
+# GNSS receiver wiring. This straddle DEFINES the knobs; a board sets their
+# values via its straddle.yaml `kconfig:` block (a non-buildable board's
+# sdkconfig.defaults is ignored, so hardware values must live there). No magic
+# constants in the .cpp — every pin is a CONFIG_GPS_*.
+menu "GPS (spangap/gps)"
+
+config GPS_UART_NUM
+    int "UART peripheral the receiver is wired to"
+    default 1
+
+config GPS_RX_PIN
+    int "Host RX gpio (<- receiver TX). -1 = receiver not wired"
+    default -1
+    help
+      The one mandatory line: NMEA arrives here. Left at -1 the GPS task
+      stays up but reports the receiver as not wired.
+
+config GPS_TX_PIN
+    int "Host TX gpio (-> receiver RX). -1 = not wired"
+    default -1
+    help
+      Used to command the receiver (wake edges, standby, fix-rate tuning).
+      Without it the receiver still works read-only: no standby on disable
+      and no PSM rate control.
+
+config GPS_PPS_PIN
+    int "Pulse-per-second gpio (-1 = not wired)"
+    default -1
+    help
+      The receiver's PPS/TIMEPULSE output. Wired, it replaces the guessed
+      pipeline lag with a measurement: the edge marks the top of the second the
+      next NMEA sentence names, so the clock is disciplined against a pulse
+      rather than against an estimate of how long the serial path took.
+
+config GPS_POWER_PIN
+    int "Receiver power-switch gpio (-1 = no switch, or one the board owns)"
+    default -1
+    help
+      A GPIO that gates the receiver's supply. Left at -1 with no board hook,
+      "off" is the deepest standby the chip itself offers. See
+      GPS_POWER_KEEPS_BACKUP before using this: cutting a receiver's supply
+      costs it the ephemeris, and a cold start is 30 s of full-power
+      acquisition to save a few microamps.
+
+config GPS_POWER_ACTIVE_HIGH
+    bool "The power-switch gpio is active high"
+    default y
+    help
+      Ignored when GPS_POWER_PIN is -1.
+
+config GPS_POWER_KEEPS_BACKUP
+    bool "Cutting that supply leaves the receiver's backup rail powered"
+    default n
+    help
+      Say y where the board's switch drops VCC/V_IO but leaves V_BCKP alive
+      from the battery — the receiver then keeps its ephemeris and hot-starts
+      when it comes back, so powering it down is nearly free. Left n, the
+      firmware treats a power cut as expensive and prefers the chip's own
+      standby. A board states this; the straddle will not guess it.
+
+config GPS_FORCE_PIN
+    int "L76K FORCE_ON / wake gpio (-1 = not wired)"
+    default -1
+    help
+      The one way back out of an L76K's deep backup: the chip ignores its
+      UART there, so a board that does not bring this line out can only
+      power-cycle to revive a receiver we put to sleep. Where the board does
+      wire it (the T-Beam Supreme brings it out on GPIO 7), a pulse HIGH on
+      re-enable wakes the chip and the power-cycle notice never appears.
+      Pulsed, not held: FORCE_ON held high keeps the receiver in full-power
+      mode and standby would stop saving anything.
+
+endmenu
