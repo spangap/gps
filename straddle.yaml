@@ -45,10 +45,11 @@ settings:
         when_kconfig: "CONFIG_STRADDLE_IMU"
       - slider: { label: "Quiet time (min)", key: "s.gps.quiet_min", min: 1, max: 120 }
         when_kconfig: "CONFIG_STRADDLE_IMU"
-      # Only where the board's switch leaves the receiver's backup rail alive:
-      # anywhere else, cutting the supply costs the ephemeris and buys a cold
-      # start next time.
-      - switch: { label: "Unpower when off", key: "s.gps.power_off" }
+      # s.gps.power = the supply follows the enable switch (default on: off
+      # means the rail is cut). Offered only where the board's switch leaves
+      # the receiver's backup rail alive: anywhere else, cutting the supply
+      # costs the ephemeris and buys a cold start next time.
+      - switch: { label: "Power only while on", key: "s.gps.power" }
         when_kconfig: "CONFIG_GPS_POWER_KEEPS_BACKUP"
       - info:
           rows:

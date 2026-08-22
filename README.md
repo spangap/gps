@@ -18,7 +18,8 @@ tune:     host → GPS   UBX-CFG-VALSET             fix cadence (u-blox M10 only
 running:  GPS  → host  RMC GGA GSA GSV VTG        drained ≤1 Hz, folded into one fix,
                                                   published to gps.* per interval
 disable:  host → GPS   UBX-RXM-PMREQ (M10)        software backup, wakes on UART RX
-                       $PMTK225,4    (L76K)       deep backup, power-cycle-only wake
+                       $PCAS12,65535 + $PMTK225,4 (9600-baud family) timed standby,
+                                                  re-armed ~9-hourly; FORCE-pin wake
 ```
 
 The task is a pure consumer/producer of storage: frontends (CLI, Settings,
@@ -36,7 +37,7 @@ their values in its `straddle.yaml` `kconfig:` block (a non-buildable board's
 | `CONFIG_GPS_UART_NUM` | `1` | UART peripheral the receiver is wired to |
 | `CONFIG_GPS_RX_PIN` | `-1` | host RX ← receiver TX; `-1` = not wired (task reports `not wired`) |
 | `CONFIG_GPS_TX_PIN` | `-1` | host TX → receiver RX; `-1` = read-only (no wake/standby/rate commands) |
-| `CONFIG_GPS_FORCE_PIN` | `-1` | L76K FORCE_ON line; `-1` = not wired, and an L76K in deep backup then needs a power cycle |
+| `CONFIG_GPS_FORCE_PIN` | `-1` | L76K FORCE_ON line; `-1` = not wired, and an L76K in standby waits for its timer or a power cycle |
 | `CONFIG_GPS_PPS_PIN` | `-1` | pulse-per-second input; wired, it replaces the guessed pipeline lag with a measurement |
 | `CONFIG_GPS_POWER_PIN` | `-1` | GPIO gating the receiver's supply; `-1` = none, or a switch the board owns through `gpsBoardPower()` |
 | `CONFIG_GPS_POWER_ACTIVE_HIGH` | `y` | polarity of that GPIO |
@@ -50,9 +51,14 @@ can express. With neither, "off" is the deepest standby the chip itself offers.
 
 Cutting the supply is reserved for **off**, never for duty cycling: a receiver
 that loses its ephemeris pays a 30 s cold start at full power to have saved tens
-of microamps. Even on disable it happens only when `s.gps.power_off` is set, and
-that row only exists where the board declared `CONFIG_GPS_POWER_KEEPS_BACKUP` —
-i.e. where V_BCKP survives the cut and the receiver still hot-starts.
+of microamps. On disable it is governed by `s.gps.power` (default 1): **the
+supply follows the enable switch** — the rail cut is the one off no receiver
+command dialect can ignore, where the chip's own standby is both
+dialect-dependent and hundreds of µA against backup's tens. `s.gps.power=0`
+leaves the rail up across disable and relies on that standby instead; its
+settings row is offered only where the board declared
+`CONFIG_GPS_POWER_KEEPS_BACKUP` — i.e. where V_BCKP survives the cut and the
+receiver still hot-starts.
 
 **PPS**, where `CONFIG_GPS_PPS_PIN` names the line: an ISR stamps the edge with
 `esp_timer`, and since that edge is the top of the second the next time-bearing
@@ -75,7 +81,7 @@ checksum-valid NMEA sentence, and infers the model from the baud that worked:
 | Chip | Default baud | Notes |
 |---|---|---|
 | u-blox **MIA-M10Q** | 38400 | speaks UBX as well as NMEA; UART-wakeable software backup |
-| Quectel **L76K** | 9600 | CASIC/`$PCAS` command set; no PMTK power-down without the FORCE pin |
+| Quectel **L76K** | 9600 | CASIC AT6558 core: `$PCAS` command set, `$PMTK` silently ignored; timed `$PCAS12` standby, FORCE-pin wake |
 
 This is a ship-default distinguisher, not a true probe — a receiver
 reconfigured to a non-default baud would be mis-identified, which is out of
@@ -93,7 +99,7 @@ restart is covered by the 1.5 s listen window).
 | `s.gps.ignore_clock` | `0` | 1 = never set the system clock from GPS |
 | `s.gps.imu_assist` | `1` | track only while the device is moving (only where [imu](../imu) is staged) |
 | `s.gps.quiet_min` | `10` | minutes of stillness before the receiver is parked |
-| `s.gps.power_off` | `0` | cut the receiver's supply when disabled (only where the board's switch keeps its backup rail) |
+| `s.gps.power` | `1` | the supply follows `s.gps.enable` — disabled means the rail is cut; `0` keeps the rail up and uses chip standby only (settings row offered only where the board's switch keeps its backup rail) |
 
 `s.gps.interval` drives the receiver's own update rate on the u-blox MIA-M10Q:
 one `UBX-CFG-VALSET` sets `CFG-RATE-MEAS` to the period and
@@ -135,9 +141,10 @@ Four rules keep it from being clever at the wrong moment:
   moving. A dead accelerometer costs battery, never position.
 - **Never park before the first fix.** A node that boots stationary still needs
   its position once.
-- **Never park a receiver we could not wake.** An L76K's deep backup is left
-  only by its FORCE_ON pin, so on a board that doesn't wire one, parking is
-  skipped rather than risking a fix that never returns.
+- **Never park a receiver we could not wake.** An L76K's standby is left by
+  its FORCE_ON pin (or its own timer expiring, hours later), so on a board that
+  doesn't wire the pin, parking is skipped rather than risking a fix that
+  cannot return on demand.
 - **Park is not off.** `s.gps.enable` is untouched, the supply is never cut
   here, and the chip keeps its ephemeris — which is what makes coming back a
   hot start rather than a 30 s cold one.
@@ -225,24 +232,45 @@ reachable low-power state over the UART, then drops the UART:
   wakeup source `uartrx`). Real low power, and it **wakes on a UART RX edge**,
   so re-enabling revives it automatically (autobaud's wake byte does it). No
   user action needed.
-- **L76K** — `$PMTK225,4` **deep backup**. The documented `$PCAS` set has no
-  UART-wakeable standby; its low-power wake is the FORCE_ON pin. Where the board
-  wires it (`CONFIG_GPS_FORCE_PIN` — the T-Beam Supreme's GPIO 7), re-enabling
-  pulses that pin HIGH for 20 ms and then releases it, and the chip comes back
-  like the u-blox does; held high instead of pulsed it would force full power
-  and there would be no standby to come back from. Where the board doesn't wire
-  it, this is a deliberate trade (chosen over no standby at all): real power
-  saving, but **the only way back is a power cycle**. The task records that in a
-  RAM flag; on re-enable it doesn't fumble the serial — it publishes
-  `gps.state = power-cycle to wake`. A real reboot clears the flag (fresh
-  power = fresh chip) and the next enable autobauds normally. The L76K's other
-  backup variants also need the FORCE pin to wake.
+- **L76K** — its core is a **CASIC AT6558**, which speaks `$PCAS` and
+  **silently ignores MTK's `$PMTK` dialect** — a `$PMTK225,4` alone leaves it
+  tracking at ~20 mA behind a `gps.state` that says standby. Standby is
+  therefore **`$PCAS12,65535`**, and both dialects are sent: a 9600-baud
+  MTK-core unit (an L76B, say) takes the `$PMTK225,4` and discards the
+  `$PCAS`. PCAS12 is a **timer** (65535 s ceiling), not a state, so the task
+  re-arms it at half the ceiling for as long as the receiver stays disabled or
+  parked on a live rail — a unit nothing re-arms wakes itself at expiry. The
+  wake is the FORCE_ON pin where the board wires it (`CONFIG_GPS_FORCE_PIN` —
+  the T-Beam Supreme's GPIO 7): re-enabling pulses it HIGH for 20 ms and then
+  releases it; held high instead of pulsed it would force full-power mode and
+  there would be no standby to come back from. Where the board doesn't wire
+  it, re-enable can only wait — the task publishes
+  `gps.state = power-cycle to wake`, and either a power cycle or the timer's
+  own expiry brings the chip back.
 
-> Caveat: the L76K deep-backup command relies on the chip accepting
-> `$PMTK225,4` (Meshtastic drives L76K backup the same way). If a unit ignores
-> PMTK entirely, the command is a silent no-op — the chip keeps running and the
-> "power-cycle to wake" status is misleading for that unit. The u-blox path is
-> unambiguous.
+> The chip's own standby is hundreds of µA, not the tens-of-µA of hardware
+> backup — which is why, where a board owns the receiver's supply, the default
+> (`s.gps.power=1`) cuts the rail on disable instead.
+
+Two invariants keep the standby from silently un-happening:
+
+- **The UART pins are parked whenever the driver is down.** A deleted UART
+  leaves both lines floating, and light sleep's pin isolation floats them again
+  on every nap — edges a u-blox in software backup treats as its wake-up call.
+  So after every teardown (disable, park, failed detect) TX is driven at the
+  UART idle level and held through light sleep, and RX gets a defined pull;
+  with the rail cut, TX is driven low instead so the dead receiver isn't
+  back-fed.
+- **FORCE_ON is released to a floating input.** After the 20 ms wake pulse the
+  pin is left input with both pulls off — an internal pull-up left on that line
+  holds an L76K in forced full-power mode, where every backup command is a
+  no-op.
+
+A build that boots with `s.gps.enable=0` still gets the standby: the board
+raises the receiver's rail before storage is readable, so the chip comes up
+tracking at full power. The disable path detects that case (receiver powered,
+never run this boot), autobauds once, sends the backup command and tears the
+UART straight back down.
 
 ## CLI
 
@@ -266,7 +294,7 @@ the key is absent from storage rather than present and inert:
 | Row | Gate | Key |
 |---|---|---|
 | `IMU assisted` + `Quiet time (min)` | `CONFIG_STRADDLE_IMU` | `s.gps.imu_assist`, `s.gps.quiet_min` |
-| `Unpower when off` | `CONFIG_GPS_POWER_KEEPS_BACKUP` | `s.gps.power_off` |
+| `Power only while on` | `CONFIG_GPS_POWER_KEEPS_BACKUP` | `s.gps.power` |
 
 The assist rows gate on the imu straddle being **staged**, not on the sensor
 answering. The accelerometer is soldered to the boards that have one, so

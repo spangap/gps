@@ -16,12 +16,19 @@
  * put the chip into standby over the UART instead, then tear the UART down:
  *   - u-blox M10: UBX-RXM-PMREQ software backup — real low power, wakes on a
  *     UART RX edge (so on re-enable a dummy byte revives it; see gpsAutobaud).
- *   - L76K: the documented PCAS set has no UART-wakeable standby — its low-power
- *     wake is the FORCE_ON pin. We send $PMTK225,4 deep backup anyway: real
- *     power saving, and where the board wires that pin (CONFIG_GPS_FORCE_PIN) a
- *     pulse on re-enable brings the chip back. On a board that doesn't wire it
- *     the only way back is a power cycle, so we publish a "power-cycle to wake"
- *     status (s_needsPowerCycle) instead of trying.
+ *   - L76K: a CASIC AT6558 core, which speaks $PCAS and SILENTLY IGNORES MTK's
+ *     $PMTK dialect — so standby is $PCAS12,65535 (both dialects are sent; a
+ *     9600-baud MTK unit takes the $PMTK225,4 and discards the $PCAS). PCAS12
+ *     is a TIMER, not a state: the task re-arms it while the receiver stays
+ *     disabled on a live rail, or the chip wakes itself at expiry. The wake is
+ *     the FORCE_ON pin where the board wires it (CONFIG_GPS_FORCE_PIN), pulsed
+ *     on re-enable; without the pin, re-enable can only wait for the timer or
+ *     a power cycle (s_needsPowerCycle).
+ * Where a board owns the receiver's supply, s.gps.power (default 1) makes it
+ * follow s.gps.enable: disable cuts the rail outright — the one off no command
+ * dialect can ignore, and still a hot start where the board's switch keeps the
+ * backup rail (CONFIG_GPS_POWER_KEEPS_BACKUP). power=0 leaves the rail up and
+ * relies on the chip's own standby alone.
  * On (re-)enable gpsAutobaud sends a wake edge before listening (pulses FORCE_ON
  * where it exists, revives a u-blox over the UART; a power-cycled chip is simply
  * fresh).
@@ -103,7 +110,7 @@ static constexpr uart_port_t GPS_UART = static_cast<uart_port_t>(CONFIG_GPS_UART
 #define GPS_POWER_KEEPS_BACKUP 0
 #endif
 
-#define GPS_VERSION 2
+#define GPS_VERSION 3
 
 /* ─────────────── clock-discipline tunables ─────────────── */
 
@@ -116,6 +123,10 @@ static constexpr int64_t kHeartbeatUs  = 60ll  * 1000000;    /* ntp-staleness re
  * the ESP32 RC oscillator (huge drift, esp. across sleep), so reclaim it fast. */
 static constexpr int64_t kNtpStaleRtcUs   = 3ll * 24 * 3600 * 1000000;  /* 3 days */
 static constexpr int64_t kNtpStaleNoRtcUs = 3600ll * 1000000;           /* 1 hour */
+
+/* A CASIC receiver's $PCAS12 standby runs a timer with a 65535 s ceiling, then
+ * the chip wakes itself and tracks for nobody — re-arm at roughly half. */
+static constexpr int64_t kCasicRearmUs = 32000ll * 1000000;
 
 /* Static best-guess for the lag from the GPS fix instant to the moment the
  * time-bearing NMEA sentence is fully in our hands: receiver solution + serial
@@ -179,8 +190,10 @@ static bool          s_imuAssist = true;
 static int           s_quietS    = 600;    /* s.gps.quiet_min * 60 */
 static bool          s_parked    = false;  /* standby because nothing is moving */
 static bool          s_hadFix    = false;  /* a positioned fix has been seen this boot */
-static bool          s_powerOff  = false;  /* s.gps.power_off: cut the rail when disabled */
+static bool          s_powerFollows = true; /* s.gps.power: supply follows enable (cut when disabled) */
 static bool          s_powered   = true;   /* our view of the receiver's supply */
+static bool          s_asleep    = false;  /* receiver known to be in standby/backup */
+static int64_t       s_standbyUs = 0;      /* when a timed CASIC standby was last armed */
 
 /* PPS (CONFIG_GPS_PPS_PIN): the edge marks the top of the second the next
  * time-bearing sentence names, so it replaces the guessed pipeline lag. Written
@@ -214,10 +227,39 @@ static bool gpsPowerSet(bool on) {
         gpio_set_level((gpio_num_t)CONFIG_GPS_POWER_PIN,
                        (GPS_POWER_ACTIVE_HIGH ? on : !on) ? 1 : 0);
         s_powered = on;
+        s_asleep  = !on;   /* cut = hardware backup; restored = chip runs fresh */
         return true;
     }
-    if (gpsBoardPower && gpsBoardPower(on)) { s_powered = on; return true; }
+    if (gpsBoardPower && gpsBoardPower(on)) { s_powered = on; s_asleep = !on; return true; }
     return false;
+}
+
+/* Park the UART pins whenever the driver is not installed. uart_driver_delete
+ * leaves both lines floating, and light sleep's pin isolation
+ * (CONFIG_PM_SLP_DISABLE_GPIO) floats them again on every nap — while a u-blox
+ * in software backup is armed to wake on ANY RX edge, so a floating TX line
+ * pulls it straight back into full-power tracking on the first sleep after a
+ * disable or park. Drive TX at the UART idle level (high) and hold it through
+ * light sleep; with the rail cut, drive low instead so the dead receiver isn't
+ * back-fed through its input clamps. RX gets a matching pull so it can't float
+ * either way. gpsUartInstall's uart_set_pin takes the pins back over. */
+static void gpsParkPins(void) {
+    if (CONFIG_GPS_TX_PIN >= 0) {
+        gpio_config_t io = {};
+        io.pin_bit_mask = 1ULL << CONFIG_GPS_TX_PIN;
+        io.mode         = GPIO_MODE_OUTPUT;
+        gpio_config(&io);
+        gpio_set_level((gpio_num_t)CONFIG_GPS_TX_PIN, s_powered ? 1 : 0);
+        gpio_sleep_sel_dis((gpio_num_t)CONFIG_GPS_TX_PIN);
+    }
+    if (CONFIG_GPS_RX_PIN >= 0) {
+        gpio_config_t io = {};
+        io.pin_bit_mask  = 1ULL << CONFIG_GPS_RX_PIN;
+        io.mode          = GPIO_MODE_INPUT;
+        io.pull_up_en    = s_powered ? GPIO_PULLUP_ENABLE  : GPIO_PULLUP_DISABLE;
+        io.pull_down_en  = s_powered ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE;
+        gpio_config(&io);
+    }
 }
 
 /* ─────────────── PPS ─────────────── */
@@ -444,10 +486,20 @@ static void gpsWake(void) {
         gpio_set_direction((gpio_num_t)CONFIG_GPS_FORCE_PIN, GPIO_MODE_OUTPUT);
         gpio_set_level((gpio_num_t)CONFIG_GPS_FORCE_PIN, 1);
         vTaskDelay(pdMS_TO_TICKS(20));
-        gpio_reset_pin((gpio_num_t)CONFIG_GPS_FORCE_PIN);
+        /* Release to input with BOTH pulls off — not gpio_reset_pin, whose
+         * reset state includes the internal pull-up, and an L76K with FORCE_ON
+         * held high is forced into full-power mode, turning every deep-backup
+         * command sent afterwards into a no-op. */
+        gpio_config_t io = {};
+        io.pin_bit_mask = 1ULL << CONFIG_GPS_FORCE_PIN;
+        io.mode         = GPIO_MODE_INPUT;
+        io.pull_up_en   = GPIO_PULLUP_DISABLE;
+        io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        gpio_config(&io);
     }
     const uint8_t wake[2] = { 0xFF, 0xFF };
     uart_write_bytes(GPS_UART, wake, sizeof(wake));
+    s_asleep = false;
 }
 
 /* Put the detected receiver into its deepest reachable low-power state, then let
@@ -456,13 +508,22 @@ static void gpsStandby(void) {
     if (s_baud == 38400) {            /* u-blox M10 — UART-wakeable software backup */
         ubxSend(0x02, 0x41, kUbxPmreqBackup, sizeof(kUbxPmreqBackup));
         info("u-blox software backup (wakes on UART)");
-    } else if (s_baud == 9600) {      /* L76K — deep backup, FORCE-pin-only wake */
+    } else if (s_baud == 9600) {
+        /* The L76K's core is a CASIC AT6558: it speaks $PCAS and silently
+         * ignores MTK's $PMTK dialect — a $PMTK225,4 alone leaves it tracking
+         * at ~20 mA behind a gps.state that says standby. Send both dialects;
+         * each chipset discards the other's. PCAS12 is a TIMER (65535 s
+         * ceiling), so the task re-arms it while the receiver stays disabled
+         * on a live rail (see gpsTaskMain). */
+        nmeaSend("PCAS12,65535");
         nmeaSend("PMTK225,4");
+        s_standbyUs = esp_timer_get_time();
         s_needsPowerCycle = CONFIG_GPS_FORCE_PIN < 0;
-        if (s_needsPowerCycle) info("L76K deep backup (power-cycle to wake)");
-        else                   info("L76K deep backup (FORCE pin wakes it)");
+        if (s_needsPowerCycle) info("L76K standby (wakes on its own timer or a power cycle)");
+        else                   info("L76K standby (FORCE pin wakes it)");
     }
     uart_wait_tx_done(GPS_UART, pdMS_TO_TICKS(100));   /* flush before drop */
+    s_asleep = true;
 }
 
 /* Tune the receiver's fix cadence to s_interval:
@@ -769,6 +830,7 @@ static void gpsPark(void) {
                                    * the ephemeris survives and the return is a hot
                                    * start rather than a 30 s cold one */
     gpsUartUninstall();
+    gpsParkPins();   /* a floating TX edge would wake the receiver right back */
     s_running = false;
     s_parked  = true;
     publishModel("parked (still)", modelForBaud(s_baud), s_baud);
@@ -837,7 +899,7 @@ static void applyConfig(void) {
 
     s_enabled     = storageGetInt("s.gps.enable", 0) != 0;
     s_ignoreClock = storageGetInt("s.gps.ignore_clock", 0) != 0;
-    s_powerOff    = storageGetInt("s.gps.power_off", 0) != 0;
+    s_powerFollows = storageGetInt("s.gps.power", 1) != 0;
 #if CONFIG_STRADDLE_IMU
     s_imuAssist   = storageGetInt("s.gps.imu_assist", 1) != 0;
     int quietMin  = storageGetInt("s.gps.quiet_min", 10);
@@ -853,11 +915,29 @@ static void applyConfig(void) {
             gpsStandby();              /* backup the chip before dropping the line */
             gpsUartUninstall();
             s_running = false;
+        } else if (!s_asleep && s_powered && CONFIG_GPS_RX_PIN >= 0 &&
+                   !s_needsPowerCycle && !(s_powerFollows && gpsHasPowerSwitch())) {
+            /* Disabled without ever running this boot (enable=0 at power-on):
+             * the board raises the rail before storage is readable, so the
+             * receiver is tracking at full power with nobody listening — and
+             * the standby above only ever went to a receiver that was running.
+             * Find it once and put it into backup. A receiver we backed up
+             * last boot is revived by the probe's own wake edge and lands
+             * back in backup; one the probe cannot wake was asleep already.
+             * Skipped when the rail is about to be cut below — that IS the
+             * standby. */
+            pmLockAcquire(s_pmLock);
+            int baud = gpsAutobaud();
+            pmLockRelease(s_pmLock);
+            if (baud) { s_baud = baud; gpsStandby(); }
+            else      s_asleep = true;   /* absent, or in a backup no probe wakes */
+            gpsUartUninstall();
         }
-        /* Cutting the rail is the "off means off" case, and only where the board
-         * says the receiver keeps its backup supply through it — otherwise the
-         * next enable pays a cold start to have saved a few tens of µA. */
-        if (s_powerOff && gpsHasPowerSwitch() && s_powered && gpsPowerSet(false)) {
+        /* The supply follows enable (s.gps.power, the default): off means the
+         * rail is cut. Where the board's switch keeps the backup rail the next
+         * enable is still a hot start; a board without that guarantee pays a
+         * cold start, which is the trade s.gps.power=0 exists to refuse. */
+        if (s_powerFollows && gpsHasPowerSwitch() && s_powered && gpsPowerSet(false)) {
             publishModel("off (unpowered)", s_baud ? modelForBaud(s_baud) : "-", s_baud);
             info("disabled (supply cut)");
         } else if (s_baud) {
@@ -866,6 +946,7 @@ static void applyConfig(void) {
         } else {
             publishModel("off", s_baud ? modelForBaud(s_baud) : "-", s_baud);
         }
+        gpsParkPins();   /* the UART is down either way — no floating lines into the receiver */
         return;
     }
     if (!s_powered) {
@@ -918,6 +999,7 @@ static void applyConfig(void) {
     if (s_baud == 0) {
         warn("no NMEA on UART (RX=%d) at any baud", CONFIG_GPS_RX_PIN);
         publishModel("not detected", "not detected", 0);
+        gpsParkPins();
         return;
     }
     s_running = true;
@@ -1048,6 +1130,23 @@ static void gpsTaskMain(void*) {
             s_lastHeartbeatUs = now;
         }
 
+        /* A CASIC receiver's standby is a timer: left disabled (or parked) on
+         * a live rail past the 65535 s ceiling, the chip wakes itself and
+         * tracks for nobody. Re-arm at half the ceiling — FORCE pulse first,
+         * because a mid-standby CASIC is deaf to the UART (harmless if the
+         * timer already expired: the chip is awake and just takes the
+         * command). */
+        if ((!s_enabled || s_parked) && s_asleep && s_powered &&
+            s_baud == 9600 && s_standbyUs && now - s_standbyUs >= kCasicRearmUs) {
+            if (gpsUartInstall(s_baud)) {
+                gpsWake();
+                vTaskDelay(pdMS_TO_TICKS(300));   /* restart before it takes a command */
+                gpsStandby();
+                gpsUartUninstall();
+            }
+            gpsParkPins();
+        }
+
         /* Single wait point. Running: wake ≤1 s to drain the 1 Hz stream and to
          * hit the next publish deadline (no IRQ/PPS wired). Otherwise block until
          * a config change — but never longer than the next heartbeat is due. */
@@ -1074,9 +1173,10 @@ void GpsService::onInit() {
         storageDefault("s.gps.imu_assist", 1);     /* track only while the device is moving */
         storageDefault("s.gps.quiet_min", 10);     /* minutes of stillness before parking */
 #endif
-#if CONFIG_GPS_POWER_KEEPS_BACKUP
-        storageDefault("s.gps.power_off", 0);      /* cut the receiver's supply when disabled */
-#endif
+        /* s.gps.power (default 1): the supply follows enable wherever a board
+         * owns a switch — the rail cut is the one off no receiver dialect can
+         * ignore. Inert without a switch. */
+        storageDefault("s.gps.power", 1);
         storageSet("s.gps.version", GPS_VERSION);
         storageEnd();
     }

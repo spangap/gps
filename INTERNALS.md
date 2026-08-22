@@ -43,11 +43,28 @@ chip into its deepest UART-reachable state, then drops the UART:
 - **u-blox M10** — `UBX-RXM-PMREQ` software backup (`backup|force`, wakeup
   `uartrx`). Real low power, wakes on a UART RX edge → re-enable revives it
   automatically.
-- **L76K** — `$PMTK225,4` deep backup. The `$PCAS` set has no UART-wakeable
-  standby (its low-power wake is a FORCE pin, assumed unwired), so this is a
-  one-way trip: the task sets `s_needsPowerCycle`, and on re-enable publishes
-  `gps.state = power-cycle to wake` instead of fumbling the serial. A reboot
-  clears the flag (fresh power = fresh chip).
+- **L76K** — a CASIC AT6558 core: `$PCAS12,65535` standby, with `$PMTK225,4`
+  sent alongside for a 9600-baud MTK-core unit — each chipset silently
+  discards the other's dialect, which cuts both ways: the wrong one alone is a
+  no-op and the chip keeps tracking at ~20 mA behind a `gps.state` that says
+  standby. PCAS12 runs a **timer** (65535 s ceiling), so the task re-arms it
+  at `kCasicRearmUs` (half the ceiling) for as long as the receiver sits
+  disabled or parked on a live rail — FORCE pulse first, since a mid-standby
+  CASIC is deaf to the UART. Without a FORCE pin the task sets
+  `s_needsPowerCycle` and publishes `gps.state = power-cycle to wake` on
+  re-enable; the timer's own expiry also brings the chip back. A reboot clears
+  the flag (fresh power = fresh chip).
+
+Standby only holds if nothing edges the receiver afterwards, hence
+`gpsParkPins()` after every UART teardown: TX driven at idle (low with the rail
+cut, so nothing back-feeds), held through light sleep with `gpio_sleep_sel_dis`
+— pin isolation would float it every nap, and a u-blox in software backup wakes
+on any RX edge. FORCE_ON is released to input with both pulls off after its
+wake pulse; the GPIO reset state's pull-up would hold an L76K in forced
+full-power mode. `s_asleep` tracks whether the chip is known to be in backup:
+it is what lets a boot with `enable=0` run one rescue autobaud+standby (the
+board raised the rail before storage was readable, so the chip boots tracking)
+without re-probing on every later config write.
 
 ## Clock discipline
 
