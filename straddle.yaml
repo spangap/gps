@@ -32,8 +32,8 @@ settings:
     order: 30
     rows:
       - section: "GPS"
-      - switch: { label: "Enable",       key: "s.gps.enable" }
-      - slider: { label: "Interval (s)", key: "s.gps.interval", min: 0, max: 10 }
+      - switch: { label: "Enable GPS",   key: "s.gps.enable" }
+      - integer: { label: "Interval", unit: "s", key: "s.gps.interval", min: 0, max: 10 }
       # Motion assist. Gated on the imu straddle being staged and nothing else:
       # the accelerometer is soldered to the boards that have one, so a runtime
       # gate would only hide the control on a board whose part has failed —
@@ -43,7 +43,7 @@ settings:
         when_kconfig: "CONFIG_STRADDLE_IMU"
       - caption: "Only track while the unit is moving."
         when_kconfig: "CONFIG_STRADDLE_IMU"
-      - slider: { label: "Quiet time (min)", key: "s.gps.quiet_min", min: 1, max: 120 }
+      - integer: { label: "Quiet time", unit: "min", key: "s.gps.quiet_min", min: 1, max: 120 }
         when_kconfig: "CONFIG_STRADDLE_IMU"
       # s.gps.power = the supply follows the enable switch (default on: off
       # means the rail is cut). Offered only where the board's switch leaves
