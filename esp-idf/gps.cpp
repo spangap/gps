@@ -77,6 +77,7 @@
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_private/esp_gpio_reserve.h"   /* see gpsUartUninstall */
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -437,8 +438,17 @@ static bool gpsUartInstall(int baud) {
 }
 
 static void gpsUartUninstall(void) {
-    if (uart_is_driver_installed(GPS_UART))
-        uart_driver_delete(GPS_UART);
+    if (!uart_is_driver_installed(GPS_UART)) return;
+    uart_driver_delete(GPS_UART);
+    /* Hand the TX pin back to the GPIO reservation pool ourselves. The UART
+     * driver builds its release mask in a uint32_t (uart_release_pin), so
+     * BIT64(pin) truncates to zero for any pin >= 32 and the reservation
+     * outlives the driver. The next uart_set_pin then finds the pin taken and
+     * warns "GPIO n is not usable, maybe used by others" — once per autobaud
+     * candidate — while configuring the pad correctly anyway. Revoking only
+     * what we reserved is safe: the driver is gone and the pin is ours. */
+    if (CONFIG_GPS_TX_PIN >= 32)
+        esp_gpio_revoke(BIT64(CONFIG_GPS_TX_PIN));
 }
 
 /* ─────────────── standby / wake ─────────────── */
@@ -997,7 +1007,7 @@ static void applyConfig(void) {
     s_baud = gpsAutobaud();
     pmLockRelease(s_pmLock);
     if (s_baud == 0) {
-        warn("no NMEA on UART (RX=%d) at any baud", CONFIG_GPS_RX_PIN);
+        warn("GPS not detected");
         publishModel("not detected", "not detected", 0);
         gpsParkPins();
         return;

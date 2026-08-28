@@ -117,3 +117,15 @@ No compile-time dependency on spangap-rtc, in either direction:
   residuals.
 - **The interval clamp (0–10) is the M10's PSMCT range.** Don't widen it
   without checking `CFG-PM-*` semantics; the settings slider mirrors it.
+- **`gpsUartUninstall` revokes the TX pin's GPIO reservation by hand.**
+  `uart_release_pin()` (`esp_driver_uart/src/uart.c`) accumulates `BIT64(pin)`
+  into a `uint32_t` `released_io_mask`, so the bit truncates away for any pin
+  ≥ 32 and `esp_gpio_revoke()` never runs on it. Left alone, every
+  `uart_set_pin()` after the first finds the TX pin reserved and logs
+  `uart: GPIO <n> is not usable, maybe used by others` — cosmetic, since the pad
+  is configured and `ESP_OK` returned either way, but once per autobaud
+  candidate. Drop the revoke and the warning comes back on any board whose GPS
+  TX sits above 31.
+- **Absence is one line: `GPS not detected`.** A board with an unpopulated
+  header autobauds through every candidate at each enable, so the no-receiver
+  path has to stay quiet — one warn, then `gps.state` carries it.
