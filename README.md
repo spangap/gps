@@ -174,14 +174,14 @@ Unless `s.gps.ignore_clock` is set, GPS is a clock authority:
 
 ### RTC interplay (storage-bus only)
 
-There is no compile-time coupling to [spangap-rtc](../spangap-rtc); the
+There is no compile-time coupling to [rtc](../rtc); the
 contract is two ephemeral keys:
 
-- **`rtc.present`** (read) — published by spangap-rtc after its probe; picks
+- **`rtc.present`** (read) — published by rtc after its probe; picks
   the staleness window above. Absent reads as 0 = no RTC.
 - **`sys.time.disciplined`** (written) — a per-boot counter bumped on **every**
   discipline pass, stepped or within tolerance: "a live authority just
-  validated the system clock against its source". spangap-rtc subscribes,
+  validated the system clock against its source". rtc subscribes,
   mirroring the system clock to the chip while the bumps are fresh and keeping
   the clock *from* the chip once they go stale. Any future clock authority
   (not just GPS) may bump the same key.

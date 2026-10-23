@@ -93,7 +93,7 @@ Unless `s.gps.ignore_clock` is set, GPS is a clock authority. The model:
 
 ### RTC coupling (storage-bus only)
 
-No compile-time dependency on spangap-rtc, in either direction:
+No compile-time dependency on rtc, in either direction:
 
 - `rtc.present` (read, cached at heartbeat cadence) sizes the ntp-staleness
   window above. Absent = 0 = no RTC.
@@ -110,7 +110,7 @@ No compile-time dependency on spangap-rtc, in either direction:
   claims/releases the clock through `sys.time.ext` on the storage bus. If you
   add a clock consumer, subscribe to that key — don't add a direct dependency.
   The same goes for the RTC coupling: `rtc.present` / `sys.time.disciplined`,
-  never a link against spangap-rtc.
+  never a link against rtc.
 - **Bump `sys.time.disciplined` from every discipline pass, not just steps.**
   A within-tolerance pass still proves the clock is being validated; bumping
   only on steps would let an RTC keeper fight a live GPS over sub-second

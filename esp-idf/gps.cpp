@@ -57,11 +57,11 @@
  * to hold time, but only 1 hour without one (the RC-oscillator clock drifts).
  *
  * The RTC coupling is storage-bus only — no compile-time dependency on
- * spangap-rtc, the same way sys.time.ext keeps us free of net:
- *   - rtc.present (published by spangap-rtc after its probe) picks the ntp
+ * rtc, the same way sys.time.ext keeps us free of net:
+ *   - rtc.present (published by rtc after its probe) picks the ntp
  *     staleness window above; absent reads as 0 = no RTC, the cautious 1 hour.
  *   - sys.time.disciplined is a per-boot counter we bump on every discipline
- *     pass; spangap-rtc subscribes, mirroring the system clock to the chip
+ *     pass; rtc subscribes, mirroring the system clock to the chip
  *     while the bumps are fresh and keeping the clock FROM the chip once they
  *     go stale. With no RTC staged there is simply no subscriber.
  *
