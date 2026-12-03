@@ -183,8 +183,9 @@ contract is two ephemeral keys:
   discipline pass, stepped or within tolerance: "a live authority just
   validated the system clock against its source". rtc subscribes,
   mirroring the system clock to the chip while the bumps are fresh and keeping
-  the clock *from* the chip once they go stale. Any future clock authority
-  (not just GPS) may bump the same key.
+  the clock *from* the chip once they go stale. spangap-net's NTP client bumps
+  the same key on every sync; it is parked while GPS owns the clock, so the
+  two never bump it at once.
 
 ## Published state (`gps.*`, ephemeral)
 
